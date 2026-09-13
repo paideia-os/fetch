@@ -1,0 +1,100 @@
+# fetch -- manifest.pdxsig
+#
+# Dual-signed package manifest for `fetch` v1.0.0.
+#
+# Format: mirrors tools/user/cat/manifest.pdxsig and
+# tools/user/pdxsock/release/manifest.pdxsig.txt in the paideia-os
+# monorepo -- the text-review-friendly source-form; `paideia-as
+# release --sign` is the tool that produces the on-wire binary-encoded
+# manifest.pdxsig alongside pkg.tar.
+#
+# Substrate posture: the runtime prerequisites for producing REAL
+# cryptographic signatures + REAL sha3-256 content hashes are not
+# landed at HEAD (ml_dsa_65_{sign,verify} + sha3_256 intrinsics,
+# svc.signing-bot broker registration, pkgs.paideia-os host -- all
+# tracked in the paideia-os meta repo). Every signature and hash slot
+# below carries a documented placeholder.
+
+# ---------------------------------------------------------------
+# §1 Package identity
+# ---------------------------------------------------------------
+package:
+  name:              fetch
+  version:           1.0.0
+  wave:              R100 (paideia-os design/networking/r100-user-tools-plan.md)
+  category:          C  # Networking user tools
+  posix_ancestor:    curl (floor-scope; wget-adjacent single-GET shape)
+  release_date:      2026-09-13
+  git_tag:           v1.0.0
+  git_repo:          github.com/paideia-os/fetch
+  license:           MIT
+  paideia_as_target: v0.36.0
+
+# ---------------------------------------------------------------
+# §2 Capability manifest reference (I6)
+# ---------------------------------------------------------------
+caps_decl:
+  path:              caps.decl
+  hash_sha2_256:     TBD-RECOMPUTED-AT-SIGN
+  # hash_sha3_256:  <re-emitted by paideia-as release --sign>
+
+# ---------------------------------------------------------------
+# §3 Dependency manifest reference
+# ---------------------------------------------------------------
+deps_list:
+  path:              (none)
+  # v1.0.0 has zero cross-repo dependencies: the TCP-connect path and
+  # the URL scanner are both self-contained WEAK stand-ins for
+  # libpdx-net.net_tcp_connect / libpdx-url.url_parse (see src/main.pdx
+  # header), pending those libraries becoming linkable from a
+  # satellite repo.
+
+# ---------------------------------------------------------------
+# §4 Content hashes over the shipped tree
+# ---------------------------------------------------------------
+content_hashes:
+  algorithm:         sha2-256          # interim; on-wire uses sha3-256
+  entries:
+    - path: LICENSE
+      hash: TBD-RECOMPUTED-AT-SIGN
+    - path: caps.decl
+      hash: TBD-RECOMPUTED-AT-SIGN
+    - path: src/main.pdx
+      hash: TBD-RECOMPUTED-AT-SIGN
+
+# ---------------------------------------------------------------
+# §5 Declared output schemas
+# ---------------------------------------------------------------
+declared_output_schemas:
+  - name:            (none)
+  # v1.0.0 writes the raw HTTP response body to fd 1 as plain bytes;
+  # no semantic-pipe / typed-record emission at this milestone.
+
+# ---------------------------------------------------------------
+# §6 Author signature -- first of two ML-DSA-65 signatures
+# ---------------------------------------------------------------
+author_signature:
+  algorithm:         ML-DSA-65
+  signer:            paideia-os-team
+  signer_pk_id:      PENDING
+  signature_ml_dsa_65: PENDING
+
+# ---------------------------------------------------------------
+# §7 Root re-signature -- second of two ML-DSA-65 signatures
+# ---------------------------------------------------------------
+root_signature:
+  algorithm:         ML-DSA-65
+  signer:            paideia_root_pk
+  signer_pk_id:      PENDING
+  signature_ml_dsa_65: PENDING
+  countersigned_by:  svc.signing-bot
+  countersigner_note: pending
+
+# ---------------------------------------------------------------
+# §8 Substrate-gate refusal witness
+# ---------------------------------------------------------------
+# `pkg install fetch` from this manifest MUST refuse until BOTH
+# signature blocks carry non-PENDING bytes. Refusal exit code is 4
+# (cap denied per caps-decl-format.md I4) -- the missing cap here is
+# the implicit KIND_SIGNATURE(verify, *) placeholder bytes cannot
+# satisfy.

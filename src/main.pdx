@@ -1,0 +1,641 @@
+// src/main.pdx -- fetch v1.0.0 (M1-004, paideia-os/fetch#2).
+//
+// `fetch <url>` -- one-shot HTTP/1.1 GET client. This file is the
+// ring-3 ELF entry point (`_start`), argv-wired per the frozen execve
+// ABI (design/user/execve-abi.md in the paideia-os monorepo):
+//   rdi = argc, rsi = argv (VA of a char*[]), rdx = envp (unused),
+//   rsp % 16 == 0 at entry.
+//
+// Scope (honest, floor-level -- this is NOT `paideia-os/pdxcurl`):
+//   - `http://` only. No HTTPS/TLS; the trust-model machinery
+//     `design/networking/pdxcurl-design.md` §3 describes is out of
+//     scope for this tool entirely, not deferred.
+//   - URL parsing is `fetch`'s OWN crude scanner, not
+//     `libpdx-url.url_parse` -- that library is not yet linkable from
+//     a satellite repo. "Crude" is the documented scope, not an
+//     accident: exactly one scheme, one optional `:port`, one
+//     optional `/path`, no query-string special-casing (a query
+//     string is just more path bytes, sent verbatim), no userinfo
+//     (`user:pass@host`), no IPv6 literals.
+//   - Host MUST be an IPv4 dotted-quad literal (`a.b.c.d`, each field
+//     0..255). There is no DNS resolver on this tool's path -- unlike
+//     `paideia-os/ping`'s honest "always answer 8.8.8.8" WEAK stub,
+//     `fetch` does not even pretend to resolve a hostname; an
+//     unresolvable host is a hard parse-time refusal (exit 4). This
+//     is the same escape hatch `pdxcurl-design.md`'s `--resolve=<ip>`
+//     flag documents, except here it is the ONLY mode.
+//   - The TCP connect itself (`fetch_connect_phase` below) is a
+//     direct `sys_socket`/`sys_connect` syscall sequence -- the
+//     honest WEAK stand-in for `libpdx-net.net_tcp_connect` until
+//     that library is linkable from a satellite repo. It is REAL
+//     network I/O (unlike `ping`'s ICMP/DNS stubs, which return fixed
+//     values without any syscall at all) -- "WEAK" here names the
+//     library-linkage gap, not the functionality.
+//   - One GET, one response, no redirects, no chunked-encoding
+//     awareness (the body is streamed byte-for-byte from the socket
+//     exactly as received; a chunked response's framing bytes pass
+//     through to stdout unmodified -- this tool does not parse
+//     `Transfer-Encoding`).
+//
+// Argv grammar:
+//   fetch <url>                 -- GET <url>, body to stdout, exit 0
+//   fetch                       -- usage on fd 2; exit 2
+//   fetch <a> <b> ...           -- usage on fd 2; exit 2 (argc != 2)
+//
+// Exit codes:
+//   0 = clean completion (peer closed the connection; body streamed)
+//   2 = argv usage refusal (argc != 2)
+//   3 = URL does not start with the literal 7 bytes "http://"
+//   4 = bad host: not a well-formed IPv4 dotted-quad (no DNS support)
+//   5 = bad port: non-digit, empty, or > 65535
+//   6 = sys_socket refused
+//   7 = sys_connect refused
+//   8 = a sys_send call returned a negative errno while writing the
+//       request line/headers
+//
+// URL grammar accepted: `http://<a.b.c.d>[:<port>][/<path>]`
+//   - Missing `:<port>` defaults to 80.
+//   - Missing `/<path>` defaults to `/`.
+//   - `<path>`, when present, is everything from the first `/` after
+//     the authority to the end of the string (query strings included
+//     verbatim; no percent-decoding, no fragment stripping).
+//
+// Request wire format (composed as a 5-`sys_send` chain rather than
+// copied into a scratch buffer first -- `path`/`host` are pointers
+// into argv[1], so a chain of sends needs no strlen-then-copy pass;
+// mirrors the "chained sys_write over compose-into-scratch" choice
+// `pdxsock`'s `--dry-run` preview line makes for the same reason):
+//   sys_send(fd, "GET ", 4)
+//   sys_send(fd, path_ptr, path_len)
+//   sys_send(fd, " HTTP/1.1\r\nHost: ", 17)
+//   sys_send(fd, host_ptr, host_len)
+//   sys_send(fd, "\r\n\r\n", 4)
+//
+// Response handling: a single scan pass over every `sys_recv` chunk
+// looks for the 4-byte header/body boundary `\r\n\r\n` using a small
+// hand-rolled match-position state machine (0..4; resets to 1 on a
+// `\r` mismatch, since `\r\n\r\n` has no other internal overlap -- this
+// is the same restart rule a KMP failure function would compute for
+// this exact 4-byte pattern, verified by hand for every byte value).
+// Every byte before the boundary is a header byte and is discarded
+// (not written anywhere); every byte from the matched `\n` onward,
+// in this chunk and every subsequent chunk, is written verbatim to
+// fd 1. If the socket EOFs before the boundary is ever found, nothing
+// is written to stdout and the tool still exits 0 (an empty or
+// header-only response is not itself an error at this floor scope).
+//
+// Register plan for `_start` (every value that must survive a
+// `syscall` lives in a callee-save register per the amd64
+// fast-syscall convention -- only rbx/rbp/r12..r15 are trusted across
+// a `syscall`; rax/rcx/rdx/rsi/rdi/r8..r11 are treated as fully
+// volatile around every syscall in this file, matching `pdxsock`'s
+// documented discipline):
+//   Parse phase:
+//     r12 = argc, then (post-parse) ip_u32, then (post-connect) fd
+//     r13 = argv, then (post-parse) port, then (recv phase) match_pos
+//     r14 = (parse) scratch, then host_ptr, then (recv phase) inbody flag
+//     rbx = host_len, then (recv phase) bytes read this chunk (n)
+//     r15 = path_ptr, then (recv phase) scan index into fetch_buf
+//     rbp = path_len
+//   `fd` cannot be held in a 7th callee-save register while ip_u32
+//   (r12) and port (r13) are still needed as `sys_connect`'s
+//   arguments, so it is stashed with `push rax` immediately after
+//   `sys_socket` returns and restored with `pop rax` immediately
+//   after `sys_connect` returns (mirrors the "stash a live value
+//   across a call" pattern at
+//   tools/user/libpdx-elevate/src/elevate_client_journal.pdx's
+//   `push rax; ...; pop rax` sites) -- flags from the post-connect
+//   `cmp` survive the `pop` (pop does not touch flags), so the
+//   `jl fetch_connect_fail` branch after the pop is still testing
+//   `sys_connect`'s real return value.
+//
+// SC+ IDs used (matches src/user/syscall_shim.pdx + design/user/
+// syscall-table.md):
+//   0  = sys_read     (unused directly; kept for reference)
+//   1  = sys_write    (fd, buf, count)              -> n | -errno
+//   60 = sys_exit     (status)                       -> never returns
+//   87 = sys_socket   (domain, type, proto)          -> fd | -errno
+//   91 = sys_connect  (fd, remote_ip, port)          -> 0 | -errno
+//   92 = sys_send     (fd, buf, len)                 -> n | -errno
+//   93 = sys_recv     (fd, buf, len)                 -> n | -errno
+//   94 = sys_shutdown (fd, how)                      -> 0 | -errno
+//
+// remote_ip byte order (per src/kernel/core/syscall/handlers/
+// sys_connect.pdx): bits [31:24]=a, [23:16]=b, [15:8]=c, [7:0]=d for
+// dotted-quad "a.b.c.d" -- the IP parser below packs to that order.
+//
+// Encoder discipline (paideia-as 0.36+ pitfalls, per user memory):
+//   - No `test rN, rN` anywhere; every zero-check is `cmp rN, 0`.
+//   - No 2-op `imul r, imm`; every decimal *10 is the proven
+//     `mov r10, acc; shl acc, 3; add acc, r10; add acc, r10` shape
+//     (acc*8 + acc + acc = acc*10), copied verbatim from
+//     `pdxsock_parse_port` / `pdxsock_ip_field`.
+//   - Byte loads via `xor rN, rN; mov_b rN, [ptr]` (paideia-as #1248:
+//     a byte compare needs the upper bits of the register zeroed
+//     first).
+//   - `[base + index*1]` addressing (proven at `pdxsock_ip_digit_loop`
+//     as `mov_b r8, [rdi + rcx*1]`) is used throughout for the
+//     variable-length URL scan; no addressing mode beyond
+//     base+immediate and base+index*1 is used anywhere in this file.
+//   - No `and r8-r15, imm64`; this file uses no `and` at all.
+//   - Every label is prefixed `fetch_` (paideia-as reserved-word
+//     discipline: `loop`, `if`, etc. are keywords).
+//   - Module name matches the PascalCase file basename (`Main` for
+//     `main.pdx`).
+//   - No multiline `pub let = "..."` string continuations; every
+//     literal is one line. Every `[u8; N]` array's `N` and its
+//     sibling `_len` constant were computed with `python3 -c
+//     'len(...)'` rather than hand-counted, per the "fingerprint tag
+//     size off-by-one" pitfall.
+
+module Main = structure {
+
+  // -----------------------------------------------------------------
+  // 4 KiB scratch buffer for sys_recv chunks. .bss, uninit, 8-byte
+  // aligned -- matches sys_read/sys_recv's natural transfer size in
+  // every other satellite tool in this wave.
+  // -----------------------------------------------------------------
+  pub let mut fetch_buf : [u8; 4096] = uninit @align(8)
+
+  // -----------------------------------------------------------------
+  // Diagnostic messages (fd 2). Every literal is one line; `_len` is
+  // the wire byte count (excludes the trailing NUL in the array).
+  // -----------------------------------------------------------------
+  pub let fetch_msg_usage          : [u8; 20] = "fetch: usage <url>\n\0"
+  pub let fetch_msg_usage_len      : u64      = 19
+
+  pub let fetch_msg_bad_scheme     : [u8; 31] = "fetch: bad url (need http://)\n\0"
+  pub let fetch_msg_bad_scheme_len : u64      = 30
+
+  pub let fetch_msg_bad_host       : [u8; 45] = "fetch: bad host (need IPv4 literal, no DNS)\n\0"
+  pub let fetch_msg_bad_host_len   : u64      = 44
+
+  pub let fetch_msg_bad_port       : [u8; 17] = "fetch: bad port\n\0"
+  pub let fetch_msg_bad_port_len   : u64      = 16
+
+  pub let fetch_msg_socket_fail    : [u8; 20] = "fetch: socket fail\n\0"
+  pub let fetch_msg_socket_fail_len : u64     = 19
+
+  pub let fetch_msg_connect_fail   : [u8; 21] = "fetch: connect fail\n\0"
+  pub let fetch_msg_connect_fail_len : u64    = 20
+
+  pub let fetch_msg_send_fail      : [u8; 18] = "fetch: send fail\n\0"
+  pub let fetch_msg_send_fail_len  : u64      = 17
+
+  // -----------------------------------------------------------------
+  // Request-line / header literals sent via the 5-sys_send chain
+  // described in the file header.
+  // -----------------------------------------------------------------
+  pub let fetch_lit_get            : [u8; 5]  = "GET \0"
+  pub let fetch_lit_get_len        : u64      = 4
+
+  pub let fetch_lit_httpver_host   : [u8; 18] = " HTTP/1.1\r\nHost: \0"
+  pub let fetch_lit_httpver_host_len : u64    = 17
+
+  pub let fetch_lit_crlfcrlf       : [u8; 5]  = "\r\n\r\n\0"
+  pub let fetch_lit_crlfcrlf_len   : u64      = 4
+
+  pub let fetch_lit_root_path      : [u8; 2]  = "/\0"
+  pub let fetch_lit_root_path_len  : u64      = 1
+
+  // -----------------------------------------------------------------
+  // _start -- fetch entry point. Never returns; every terminal path
+  // ends in sys_exit.
+  //
+  // Effects: {mem, sysreg} for scratch touches + every SYSCALL.
+  // Caps:    @{fs, sched, cap} -- fs is unused directly by this file
+  //          (no filesystem syscall), kept for shape parity with
+  //          every other satellite _start in this wave; sched for
+  //          exit; cap for the socket-syscall family (kernel-side
+  //          gated per src/kernel/core/syscall/handlers/sys_socket.pdx
+  //          et al).
+  // -----------------------------------------------------------------
+  pub let _start : () -> () !{mem, sysreg} @{fs, sched, cap} =
+    fn () -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs, sched, cap},
+      justification: "fetch v1.0.0 M1-004 (paideia-os/fetch#2): one-shot HTTP/1.1 GET client. Step 0 latches argc/argv (r12/r13) from the execve-ABI entry registers. Step 1 gates argc == 2, else usage/exit 2. Step 2 verifies the 7-byte 'http://' prefix on argv[1], else exit 3. Step 3 scans the authority (host[:port]) for the first of ':', '/', or NUL, bounding the host substring without ever touching a NUL-terminated-string assumption on the host alone (the host is bounded by an offset comparison, not a byte-value comparison, so a decimal '.' inside a would-be hostname cannot be confused with the scan's own terminators). Colon leads into an inline decimal port parser (digits terminated by '/' or NUL, range-gated 0..65535, reusing the proven shl-add-add *10 shape); no colon defaults port to 80. A trailing '/' (found either right after the host or right after the port) opens an explicit path scan to the terminating NUL; no trailing '/' defaults the path to the static '/' literal. Step 4 parses the bounded host substring as an IPv4 dotted-quad (three dots, each field 0..255, each field capped at 3 digits to reject leading-zero-abuse overflows) directly adapted from pdxsock_ip_field/pdxsock_ip_digit_loop, packing the result into r12 in sys_connect's expected byte order; any malformed field, extra/missing dot, or over-255 field exits 4 (no DNS resolution exists on this path -- see file header). Step 5 opens a real SOCK_STREAM socket (sys_socket, SC+ 87) and connects it (sys_connect, SC+ 91) to the parsed host:port, stashing the socket fd across the connect call via `push rax; ...; pop rax` (ip_u32/port occupy the only two callee-save registers not already committed to host_ptr/host_len/path_ptr/path_len, so fd has no 7th callee-save slot available until after connect succeeds and ip_u32's register is freed). Step 6 sends the request as a 5-sys_send chain (SC+ 92) straight from argv[1]-relative pointers -- no scratch-buffer copy, since path/host are already contiguous readable memory the kernel can copy from directly. Step 7 loops sys_recv (SC+ 93) into fetch_buf, running every chunk through a 4-byte '\\r\\n\\r\\n' match-position state machine (r13, 0..4; a mismatch on a '\\r' byte restarts the match at position 1, which is provably correct for this exact 4-byte pattern's lack of internal self-overlap beyond a leading-\\r restart) until the boundary is found, then switches to a pure passthrough (r14 = 1: every subsequent chunk, and any leftover bytes in the chunk that completed the match, is sys_write(1, ...)'d verbatim with zero further scanning). A sys_recv return of 0 (peer FIN) or negative (socket error) ends the loop and falls into a clean sys_shutdown(SHUT_RDWR)+sys_exit(0) regardless of whether a full response was ever seen -- an early or malformed close is not itself a distinct error case at this floor scope. Register discipline: every value that must survive a syscall lives in rbx/r12/r13/r14/r15/rbp (the six SysV-preserved-across-SYSCALL registers per this codebase's documented fast-syscall convention); rax/rcx/rdx/rsi/rdi/r8/r9/r10/r11 are treated as fully volatile around every syscall and are never read after one without being explicitly reloaded first. Encoder discipline (per user memory 'pdx encoder pitfalls'): no `test rN, rN` (every zero-check is `cmp rN, 0`); no 2-op `imul r, imm` (decimal *10 is the proven shl+add+add shape); byte loads via `xor rN, rN; mov_b rN, [ptr]`; `[base + index*1]` addressing for every variable-offset scan (proven at pdxsock_ip_digit_loop); every label prefixed `fetch_`; module name matches file basename PascalCase (Main); every `[u8; N]` length was computed with `python3 -c 'len(...)'`, not hand-counted.",
+      block: {
+        // ---- Step 0: latch argc / argv from execve-ABI registers. ----
+        mov r12, rdi;                           // r12 = argc
+        mov r13, rsi;                           // r13 = argv
+
+        // ---- Step 1: argc gate. ------------------------------------
+        cmp r12, 2;
+        jne fetch_usage;
+        mov rdi, [r13 + 8];                     // rdi = url_ptr = argv[1]
+
+        // ---- Step 2: verify the literal 7-byte "http://" prefix. ---
+        xor rax, rax;
+        mov_b rax, [rdi];
+        cmp rax, 0x68;                           // 'h'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 1];
+        cmp rax, 0x74;                           // 't'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 2];
+        cmp rax, 0x74;                           // 't'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 3];
+        cmp rax, 0x70;                           // 'p'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 4];
+        cmp rax, 0x3a;                           // ':'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 5];
+        cmp rax, 0x2f;                           // '/'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 6];
+        cmp rax, 0x2f;                           // '/'
+        jne fetch_bad_scheme;
+
+        // ---- Step 3: authority scan -- find end of host. -----------
+        // rcx = cursor (byte offset from rdi); host begins at offset 7.
+        mov rcx, 7;
+      fetch_auth_scan:
+        xor r8, r8;
+        mov_b r8, [rdi + rcx*1];
+        cmp r8, 0;                                // NUL: no port, no path
+        je fetch_auth_end_nul;
+        cmp r8, 0x3a;                             // ':' -- explicit port follows
+        je fetch_auth_end_colon;
+        cmp r8, 0x2f;                             // '/' -- explicit path follows
+        je fetch_auth_end_slash;
+        add rcx, 1;
+        jmp fetch_auth_scan;
+
+      fetch_auth_end_nul:
+        mov r9, rcx;                             // r9 = host_end_offset
+        mov r13, 80;                              // port = 80 (default; final placement)
+        jmp fetch_path_default;
+
+      fetch_auth_end_slash:
+        mov r9, rcx;                             // r9 = host_end_offset
+        mov r13, 80;                              // port = 80 (default; final placement)
+        mov r10, rcx;                             // r10 = path_start_offset (points at '/')
+        jmp fetch_scan_path;
+
+      fetch_auth_end_colon:
+        mov r9, rcx;                             // r9 = host_end_offset
+        add rcx, 1;                               // skip ':'
+
+        // ---- Inline decimal port parser (terminated by '/' or NUL). --
+        xor rax, rax;                             // acc = 0
+        xor r15, r15;                              // digit count
+      fetch_port_loop:
+        xor r8, r8;
+        mov_b r8, [rdi + rcx*1];
+        cmp r8, 0;
+        je fetch_port_end_nul;
+        cmp r8, 0x2f;                              // '/'
+        je fetch_port_end_slash;
+        sub r8, 48;                                // '0' = 48
+        cmp r8, 9;
+        ja fetch_bad_port;                          // non-digit
+        mov r10, rax;                               // acc = acc*10 + digit
+        shl rax, 3;
+        add rax, r10;
+        add rax, r10;
+        add rax, r8;
+        cmp rax, 65535;
+        ja fetch_bad_port;
+        add rcx, 1;
+        add r15, 1;
+        jmp fetch_port_loop;
+      fetch_port_end_nul:
+        cmp r15, 0;
+        je fetch_bad_port;                          // empty port string
+        mov r13, rax;                                // port (final placement)
+        jmp fetch_path_default;
+      fetch_port_end_slash:
+        cmp r15, 0;
+        je fetch_bad_port;
+        mov r13, rax;                                 // port (final placement)
+        mov r10, rcx;                                  // path_start_offset (points at '/')
+        jmp fetch_scan_path;
+
+        // ---- Explicit path scan: rcx/r10 = path_start_offset,
+        //      scan forward to NUL to find path_end_offset. -----------
+      fetch_scan_path:
+      fetch_path_scan_loop:
+        xor r8, r8;
+        mov_b r8, [rdi + rcx*1];
+        cmp r8, 0;
+        je fetch_path_scan_done;
+        add rcx, 1;
+        jmp fetch_path_scan_loop;
+      fetch_path_scan_done:
+        mov rax, rcx;
+        sub rax, r10;
+        mov rbp, rax;                                 // path_len (final placement)
+        lea r15, [rdi + r10*1];                        // path_ptr (final placement)
+        jmp fetch_host_ip_init;
+
+      fetch_path_default:
+        mov rbp, 1;                                    // path_len = 1
+        lea r15, [rip + fetch_lit_root_path];           // path_ptr -> "/"
+        // fall through to fetch_host_ip_init
+
+        // ---- Step 4: host_ptr/host_len + bounded IPv4 parse. --------
+        // Bounded variant of pdxsock_ip_field/pdxsock_ip_digit_loop:
+        // instead of stopping on a NUL byte, the field-end / string-end
+        // condition is "cursor == host_end_offset" (r9).
+      fetch_host_ip_init:
+        mov rax, rdi;
+        add rax, 7;
+        mov r14, rax;                                   // host_ptr (final placement)
+        mov rax, r9;
+        sub rax, 7;
+        mov rbx, rax;                                    // host_len (final placement)
+
+        mov rcx, 7;                                       // cursor = host_start_offset
+        xor rdx, rdx;                                       // rdx = accumulated u32
+        xor rsi, rsi;                                        // rsi = dot count (0..3)
+      fetch_ip_field:
+        xor rax, rax;                                         // per-field accumulator
+        xor r11, r11;                                          // per-field digit count
+      fetch_ip_digit_loop:
+        cmp rcx, r9;                                            // reached host_end_offset?
+        je fetch_ip_field_end_bound;
+        xor r8, r8;
+        mov_b r8, [rdi + rcx*1];
+        cmp r8, 0x2e;                                            // '.'
+        je fetch_ip_field_end_dot;
+        sub r8, 48;
+        cmp r8, 9;
+        ja fetch_bad_host;
+        mov r10, rax;
+        shl rax, 3;
+        add rax, r10;
+        add rax, r10;
+        add rax, r8;
+        cmp rax, 255;                                             // per-field cap (u8)
+        ja fetch_bad_host;
+        add rcx, 1;
+        add r11, 1;
+        cmp r11, 3;                                                // reject >3-digit fields
+        ja fetch_bad_host;
+        jmp fetch_ip_digit_loop;
+      fetch_ip_field_end_dot:
+        cmp r11, 0;                                                 // empty field before '.'
+        je fetch_bad_host;
+        shl rdx, 8;
+        add rdx, rax;
+        add rsi, 1;
+        cmp rsi, 3;                                                  // already saw 3 dots?
+        ja fetch_bad_host;
+        add rcx, 1;                                                   // skip '.'
+        jmp fetch_ip_field;
+      fetch_ip_field_end_bound:
+        cmp r11, 0;                                                    // empty final field
+        je fetch_bad_host;
+        cmp rsi, 3;                                                     // must have seen exactly 3 dots
+        jne fetch_bad_host;
+        shl rdx, 8;
+        add rdx, rax;
+        mov r12, rdx;                                                    // ip_u32 (final placement)
+
+        // ---- Step 5: sys_socket + sys_connect. ----------------------
+      fetch_connect_phase:
+        mov rdi, 2;                                                       // AF_INET
+        mov rsi, 1;                                                        // SOCK_STREAM
+        xor rdx, rdx;                                                       // proto = 0
+        mov rax, 87;                                                        // SC+ sys_socket
+        syscall;
+        cmp rax, 0;
+        jl fetch_socket_fail;
+        push rax;                                                            // stash fd across sys_connect
+        mov rdi, rax;                                                         // fd
+        mov rsi, r12;                                                          // remote_ip (ip_u32)
+        mov rdx, r13;                                                          // remote_port
+        mov rax, 91;                                                           // SC+ sys_connect
+        syscall;
+        cmp rax, 0;
+        pop rax;                                                                // restore fd (flags from cmp survive pop)
+        jl fetch_connect_fail;
+        mov r12, rax;                                                           // fd (final placement; ip_u32 no longer needed)
+
+        // ---- Step 6: send the request as a 5-sys_send chain. --------
+        mov rdi, r12;
+        lea rsi, [rip + fetch_lit_get];
+        mov rdx, 4;                                                              // fetch_lit_get_len
+        mov rax, 92;                                                              // SC+ sys_send
+        syscall;
+        cmp rax, 0;
+        jl fetch_send_fail;
+
+        mov rdi, r12;
+        mov rsi, r15;                                                              // path_ptr
+        mov rdx, rbp;                                                               // path_len
+        mov rax, 92;
+        syscall;
+        cmp rax, 0;
+        jl fetch_send_fail;
+
+        mov rdi, r12;
+        lea rsi, [rip + fetch_lit_httpver_host];
+        mov rdx, 17;                                                                 // fetch_lit_httpver_host_len
+        mov rax, 92;
+        syscall;
+        cmp rax, 0;
+        jl fetch_send_fail;
+
+        mov rdi, r12;
+        mov rsi, r14;                                                                 // host_ptr
+        mov rdx, rbx;                                                                  // host_len
+        mov rax, 92;
+        syscall;
+        cmp rax, 0;
+        jl fetch_send_fail;
+
+        mov rdi, r12;
+        lea rsi, [rip + fetch_lit_crlfcrlf];
+        mov rdx, 4;                                                                     // fetch_lit_crlfcrlf_len
+        mov rax, 92;
+        syscall;
+        cmp rax, 0;
+        jl fetch_send_fail;
+
+        // ---- Step 7: recv loop -- find "\r\n\r\n", stream body. -------
+      fetch_recv_loop_init:
+        xor r13, r13;                                                                    // match_pos (0..4)
+        xor r14, r14;                                                                      // inbody flag (0/1)
+      fetch_recv_loop:
+        mov rdi, r12;
+        lea rsi, [rip + fetch_buf];
+        mov rdx, 4096;
+        mov rax, 93;                                                                        // SC+ sys_recv
+        syscall;
+        cmp rax, 0;
+        jle fetch_recv_done;                                                                 // <=0: EOF or error, done
+        mov rbx, rax;                                                                          // rbx = n (bytes this chunk)
+        cmp r14, 1;
+        je fetch_body_write_all;
+        xor r15, r15;                                                                           // i = 0
+      fetch_scan_loop:
+        cmp r15, rbx;
+        je fetch_recv_loop;                                                                      // consumed whole chunk, no match yet
+        xor r8, r8;
+        lea r9, [rip + fetch_buf];
+        mov_b r8, [r9 + r15*1];
+        cmp r13, 0;
+        je fetch_mp_case0;
+        cmp r13, 1;
+        je fetch_mp_case1;
+        cmp r13, 2;
+        je fetch_mp_case2;
+        jmp fetch_mp_case3;
+      fetch_mp_case0:
+        cmp r8, 0x0d;                                                                              // '\r'
+        jne fetch_mp_reset;
+        mov r13, 1;
+        jmp fetch_scan_next;
+      fetch_mp_case1:
+        cmp r8, 0x0a;                                                                               // '\n'
+        je fetch_mp_advance1;
+        jmp fetch_mp_reset;
+      fetch_mp_advance1:
+        mov r13, 2;
+        jmp fetch_scan_next;
+      fetch_mp_case2:
+        cmp r8, 0x0d;
+        jne fetch_mp_reset;
+        mov r13, 3;
+        jmp fetch_scan_next;
+      fetch_mp_case3:
+        cmp r8, 0x0a;
+        jne fetch_mp_reset;
+        mov r13, 4;
+        jmp fetch_mp_full_match;
+      fetch_mp_reset:
+        cmp r8, 0x0d;
+        jne fetch_mp_reset_zero;
+        mov r13, 1;
+        jmp fetch_scan_next;
+      fetch_mp_reset_zero:
+        xor r13, r13;
+        jmp fetch_scan_next;
+      fetch_scan_next:
+        add r15, 1;
+        jmp fetch_scan_loop;
+      fetch_mp_full_match:
+        mov r14, 1;                                                                                   // inbody = 1
+        mov rax, rbx;
+        sub rax, r15;
+        sub rax, 1;                                                                                     // remaining = n - (r15 + 1)
+        cmp rax, 0;
+        jle fetch_recv_loop;                                                                             // nothing left in this chunk
+        mov rdi, 1;
+        lea rsi, [rip + fetch_buf];
+        add rsi, r15;
+        add rsi, 1;
+        mov rdx, rax;
+        mov rax, 1;                                                                                       // sys_write
+        syscall;
+        jmp fetch_recv_loop;
+      fetch_body_write_all:
+        mov rdi, 1;
+        lea rsi, [rip + fetch_buf];
+        mov rdx, rbx;
+        mov rax, 1;
+        syscall;
+        jmp fetch_recv_loop;
+
+      fetch_recv_done:
+        mov rdi, r12;
+        mov rsi, 2;                                                                                        // SHUT_RDWR
+        mov rax, 94;                                                                                        // SC+ sys_shutdown
+        syscall;
+        mov rdi, 0;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+        // ================================================================
+        // Diagnostic exits
+        // ================================================================
+      fetch_usage:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_usage];
+        mov rdx, 19;                                                                                          // fetch_msg_usage_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 2;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_bad_scheme:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_bad_scheme];
+        mov rdx, 30;                                                                                           // fetch_msg_bad_scheme_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 3;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_bad_host:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_bad_host];
+        mov rdx, 44;                                                                                            // fetch_msg_bad_host_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 4;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_bad_port:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_bad_port];
+        mov rdx, 16;                                                                                             // fetch_msg_bad_port_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 5;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_socket_fail:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_socket_fail];
+        mov rdx, 19;                                                                                              // fetch_msg_socket_fail_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 6;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_connect_fail:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_connect_fail];
+        mov rdx, 20;                                                                                                // fetch_msg_connect_fail_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 7;
+        mov rax, 60;
+        syscall;
+        hlt;
+
+      fetch_send_fail:
+        mov rdi, 2;
+        lea rsi, [rip + fetch_msg_send_fail];
+        mov rdx, 17;                                                                                                 // fetch_msg_send_fail_len
+        mov rax, 1;
+        syscall;
+        mov rdi, 8;
+        mov rax, 60;
+        syscall;
+        hlt
+      }
+    } @no_frame
+}

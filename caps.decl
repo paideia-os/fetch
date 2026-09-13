@@ -1,0 +1,41 @@
+# fetch -- caps.decl
+#
+# Format: R90-XREPO.013.M1-001 line-oriented caps.decl grammar
+# (paideia-os design/architecture/caps-decl-format.md).
+#
+# `!KIND_FOO <mask>` = mandatory: exec fails -EACCES if the parent's
+# cap-set does not hold at least this mask. ` KIND_FOO <mask>` (no
+# `!`) = optional: narrowed to at most this mask, dropped to zero if
+# the parent held none.
+#
+# fetch's role: minimal `fetch <url>` HTTP/1.1 GET client (paideia-os
+# design/networking/r100-user-tools-plan.md, floor-scope sibling of
+# the flagship `pdxcurl`). One TCP connect, one GET, stream body to
+# stdout.
+#
+# Kind rationale:
+#   KIND_USER          -- invoker attribution (audit record identity);
+#                         every satellite in the R100 wave lists this.
+#   KIND_TCP_CONNECT   -- the capability this tool actually needs:
+#                         "may open outbound TCP connections". No
+#                         dedicated KIND_TCP_CONNECT kind exists in the
+#                         kernel's cap enumeration at this wave (see
+#                         src/kernel/core/cap/kind.pdx) -- the real
+#                         kernel-side kind that fulfils this need is
+#                         KIND_TCP_SOCKET (mask 0x00B = READ|SEND|
+#                         INVOKE, same as paideia-os/pdxsock's own TCP
+#                         client path). This entry is declared under
+#                         the name the R100 wave dispatch uses so a
+#                         reviewer can trace intent; the shell's
+#                         exec-time cap reconciliation resolves it
+#                         against KIND_TCP_SOCKET until a dedicated
+#                         KIND_TCP_CONNECT kind (or an alias) lands in
+#                         the kernel's kind table -- same "declared for
+#                         shape, not touched" convention
+#                         `design/networking/pdxcurl-design.md` §8
+#                         uses for its own KIND_ELEVATE_CHANNEL entry.
+#   KIND_TTY           -- write the response body to the invoker's
+#                         terminal (fd 1). No read / tcsetattr needed.
+!KIND_USER               0x001   # invoker attribution (audit)
+!KIND_TCP_CONNECT        0x00B   # READ (0x1) + SEND (0x2) + INVOKE (0x8) -- resolves to KIND_TCP_SOCKET (see above)
+!KIND_TTY                0x002   # write-only: response body to stdout
