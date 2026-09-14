@@ -3,6 +3,29 @@
 All notable changes to `fetch` are recorded here. Format: keep-a-
 changelog-style, semver-ordered, newest first.
 
+## [1.1.0] - 2026-09-14 - Wave mu-01: https:// path (fetch#5)
+
+### Added
+- **`https://` scheme support.** `src/main.pdx`'s scheme check now
+  accepts `https://` alongside `http://`: a real `fetch_is_https` .bss
+  flag is latched at parse time, the authority-scan start offset and
+  the default port (443 vs 80) both key off it, and -- right after
+  `sys_connect` succeeds -- a new locally defined, `net_tls_wrap`-
+  shaped function (`fetch_net_tls_wrap`) is called with the real
+  socket fd + resolved host pointer/length.
+- **`fetch_net_tls_wrap(sock_fd, trust_cap, hostname_ptr,
+  hostname_len)`.** A WEAK unconditional-success passthrough --
+  `libpdx-net` is not linkable from a satellite repo yet (no
+  cross-repo `extern`, no STB_WEAK binding in this toolchain) and
+  libpdx-net's own `net_tls_wrap` is itself still scaffold-only. The
+  request proceeds in plaintext over the raw TCP socket; the one call
+  site is the only edit a future real libpdx-net landing needs.
+
+### Known gaps
+- No real TLS handshake, no certificate/trust verification -- see
+  `fetch_net_tls_wrap`'s own header. DNS-name hosts are still refused
+  (IPv4 dotted-quad only, unchanged from v1.0.0).
+
 ## [1.0.0] - 2026-09-13
 
 First tagged release. Closes fetch#1 (M1-003 repo bootstrap), fetch#2

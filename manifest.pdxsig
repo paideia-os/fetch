@@ -1,6 +1,6 @@
 # fetch -- manifest.pdxsig
 #
-# Dual-signed package manifest for `fetch` v1.0.0.
+# Dual-signed package manifest for `fetch` v1.1.0.
 #
 # Format: mirrors tools/user/cat/manifest.pdxsig and
 # tools/user/pdxsock/release/manifest.pdxsig.txt in the paideia-os
@@ -20,12 +20,12 @@
 # ---------------------------------------------------------------
 package:
   name:              fetch
-  version:           1.0.0
-  wave:              R100 (paideia-os design/networking/r100-user-tools-plan.md)
+  version:           1.1.0
+  wave:              Wave mu-01 (paideia-os design/networking/r100-user-tools-plan.md)
   category:          C  # Networking user tools
   posix_ancestor:    curl (floor-scope; wget-adjacent single-GET shape)
-  release_date:      2026-09-13
-  git_tag:           v1.0.0
+  release_date:      2026-09-14
+  git_tag:           v1.1.0
   git_repo:          github.com/paideia-os/fetch
   license:           MIT
   paideia_as_target: v0.36.0
@@ -43,11 +43,12 @@ caps_decl:
 # ---------------------------------------------------------------
 deps_list:
   path:              (none)
-  # v1.0.0 has zero cross-repo dependencies: the TCP-connect path and
-  # the URL scanner are both self-contained WEAK stand-ins for
-  # libpdx-net.net_tcp_connect / libpdx-url.url_parse (see src/main.pdx
-  # header), pending those libraries becoming linkable from a
-  # satellite repo.
+  # v1.1.0 still has zero cross-repo dependencies: the TCP-connect
+  # path, the URL scanner, and (new at v1.1.0) the https:// TLS-wrap
+  # call site are all self-contained WEAK stand-ins for
+  # libpdx-net.net_tcp_connect / libpdx-url.url_parse /
+  # libpdx-net.net_tls_wrap (see src/main.pdx header), pending those
+  # libraries becoming linkable from a satellite repo.
 
 # ---------------------------------------------------------------
 # §4 Content hashes over the shipped tree

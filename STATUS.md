@@ -2,12 +2,18 @@
 
 **Wave:** R100 (user-space networking tools -- paideia-os
 `design/networking/r100-user-tools-plan.md`).
-**Overall status:** **M1 closed** (2026-09-13). `fetch <url>` is a
-real, self-contained HTTP/1.1 GET client: own crude URL scanner, a
-direct-syscall TCP connect standing in for `libpdx-net.net_tcp_connect`
-until that library is linkable, and a real 5-`sys_send` request +
-scanning `sys_recv` response loop that streams the body to stdout.
-**Version:** 1.0.0 (tag `v1.0.0`, retro tag `r80-closed`).
+**Overall status:** `fetch <url>` is a real, self-contained HTTP/1.1
+GET client: own crude URL scanner, a direct-syscall TCP connect
+standing in for `libpdx-net.net_tcp_connect` until that library is
+linkable, and a real 5-`sys_send` request + scanning `sys_recv`
+response loop that streams the body to stdout. Wave mu-01
+(paideia-os/fetch#5) adds an `https://` path: real scheme detection, a
+real 443 default port, and a real post-connect call site to a locally
+defined `net_tls_wrap`-shaped WEAK-passthrough function (`libpdx-net`
+is not yet linkable from a satellite repo) -- the request still
+travels in plaintext.
+**Version:** 1.1.0 (tag `v1.1.0`; prior tag `v1.0.0`, retro tag
+`r80-closed`).
 
 ## Milestone checklist
 

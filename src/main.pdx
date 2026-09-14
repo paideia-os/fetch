@@ -1,4 +1,24 @@
-// src/main.pdx -- fetch v1.0.0 (M1-004, paideia-os/fetch#2).
+// src/main.pdx -- fetch v1.1.0 (Wave mu-01, paideia-os/fetch#5).
+//
+// Wave mu-01 adds an `https://` path alongside the existing
+// `http://`-only v1.0.0 scope. `https://<ipv4>[:port][/path]` is now
+// accepted: the default port becomes 443 (vs. 80 for `http://`), and
+// right after `sys_connect` succeeds this file calls a real, locally-
+// defined, `net_tls_wrap`-shaped function (`fetch_net_tls_wrap`) whose
+// body is a WEAK unconditional-success passthrough -- `libpdx-net` is
+// not linkable from a satellite repo yet (no cross-repo `extern`, no
+// STB_WEAK binding in this toolchain -- see `pdxcurl`'s
+// `src/tls_wire.pdx` for the canonical statement of this constraint,
+// which this file follows verbatim) and libpdx-net's OWN
+// `net_tls_wrap` (v0.5.0, no v0.6.0 tag published yet at this wave)
+// is itself still scaffold-only (ClientHello-send only, no ServerHello
+// wait, no key derivation). An `https://` request in this v1.1.0
+// binary therefore proceeds in PLAINTEXT over the raw TCP socket,
+// identically to `pdxcurl`'s own `--trust=cap:<n>` wiring landing --
+// this is a wiring landing (the scheme detection, the port default,
+// the call site, and the failure-handling shape all exist and are
+// exercised), not a real handshake. The ONE call site is the only
+// edit a future real libpdx-net landing needs.
 //
 // `fetch <url>` -- one-shot HTTP/1.1 GET client. This file is the
 // ring-3 ELF entry point (`_start`), argv-wired per the frozen execve
@@ -7,9 +27,13 @@
 //   rsp % 16 == 0 at entry.
 //
 // Scope (honest, floor-level -- this is NOT `paideia-os/pdxcurl`):
-//   - `http://` only. No HTTPS/TLS; the trust-model machinery
-//     `design/networking/pdxcurl-design.md` §3 describes is out of
-//     scope for this tool entirely, not deferred.
+//   - `http://` and (since Wave mu-01) `https://`. The TLS layer
+//     itself is still a WEAK passthrough (see the wave header above) --
+//     `https://` gets real scheme detection, a real 443 default port,
+//     and a real post-connect call site, but not yet a real handshake.
+//     The trust-model machinery `design/networking/pdxcurl-design.md`
+//     §3 describes (a `--trust=` flag, cap-resolved trust anchors)
+//     remains entirely out of scope for this tool.
 //   - URL parsing is `fetch`'s OWN crude scanner, not
 //     `libpdx-url.url_parse` -- that library is not yet linkable from
 //     a satellite repo. "Crude" is the documented scope, not an
@@ -45,7 +69,7 @@
 // Exit codes:
 //   0 = clean completion (peer closed the connection; body streamed)
 //   2 = argv usage refusal (argc != 2)
-//   3 = URL does not start with the literal 7 bytes "http://"
+//   3 = URL does not start with "http://" or "https://"
 //   4 = bad host: not a well-formed IPv4 dotted-quad (no DNS support)
 //   5 = bad port: non-digit, empty, or > 65535
 //   6 = sys_socket refused
@@ -53,8 +77,8 @@
 //   8 = a sys_send call returned a negative errno while writing the
 //       request line/headers
 //
-// URL grammar accepted: `http://<a.b.c.d>[:<port>][/<path>]`
-//   - Missing `:<port>` defaults to 80.
+// URL grammar accepted: `http[s]://<a.b.c.d>[:<port>][/<path>]`
+//   - Missing `:<port>` defaults to 80 (http) or 443 (https).
 //   - Missing `/<path>` defaults to `/`.
 //   - `<path>`, when present, is everything from the first `/` after
 //     the authority to the end of the string (query strings included
@@ -157,6 +181,12 @@ module Main = structure {
   // -----------------------------------------------------------------
   pub let mut fetch_buf : [u8; 4096] = uninit @align(8)
 
+  // Wave mu-01 (fetch#5): 0 = http:// (default port 80), 1 = https://
+  // (default port 443, TLS-wrap call site exercised post-connect).
+  // Latched once at Step 2 scheme detection, read back at every
+  // auth-start-offset / default-port site and right after sys_connect.
+  pub let mut fetch_is_https : u64 = 0
+
   // -----------------------------------------------------------------
   // Diagnostic messages (fd 2). Every literal is one line; `_len` is
   // the wire byte count (excludes the trailing NUL in the array).
@@ -225,7 +255,11 @@ module Main = structure {
         jne fetch_usage;
         mov rdi, [r13 + 8];                     // rdi = url_ptr = argv[1]
 
-        // ---- Step 2: verify the literal 7-byte "http://" prefix. ---
+        // ---- Step 2: verify "http://" or "https://" (Wave mu-01). --
+        // Both share the 4-byte "http" prefix (offsets 0..3); offset 4
+        // then discriminates: ':' -> plain http (auth starts at 7,
+        // default port 80), 's' -> https (auth starts at 8, default
+        // port 443, fetch_is_https latched to 1).
         xor rax, rax;
         mov_b rax, [rdi];
         cmp rax, 0x68;                           // 'h'
@@ -244,8 +278,13 @@ module Main = structure {
         jne fetch_bad_scheme;
         xor rax, rax;
         mov_b rax, [rdi + 4];
-        cmp rax, 0x3a;                           // ':'
-        jne fetch_bad_scheme;
+        cmp rax, 0x3a;                           // ':' -- plain http
+        je fetch_scheme_http;
+        cmp rax, 0x73;                           // 's' -- https
+        je fetch_scheme_https;
+        jmp fetch_bad_scheme;
+
+      fetch_scheme_http:
         xor rax, rax;
         mov_b rax, [rdi + 5];
         cmp rax, 0x2f;                           // '/'
@@ -254,10 +293,34 @@ module Main = structure {
         mov_b rax, [rdi + 6];
         cmp rax, 0x2f;                           // '/'
         jne fetch_bad_scheme;
+        xor rax, rax;
+        mov [rip + fetch_is_https], rax;         // is_https = 0
+        jmp fetch_scheme_done;
 
+      fetch_scheme_https:
+        xor rax, rax;
+        mov_b rax, [rdi + 5];
+        cmp rax, 0x3a;                           // ':'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 6];
+        cmp rax, 0x2f;                           // '/'
+        jne fetch_bad_scheme;
+        xor rax, rax;
+        mov_b rax, [rdi + 7];
+        cmp rax, 0x2f;                           // '/'
+        jne fetch_bad_scheme;
+        mov rax, 1;
+        mov [rip + fetch_is_https], rax;         // is_https = 1
+        // fall through to fetch_scheme_done
+
+      fetch_scheme_done:
         // ---- Step 3: authority scan -- find end of host. -----------
-        // rcx = cursor (byte offset from rdi); host begins at offset 7.
+        // rcx = cursor (byte offset from rdi); host begins at offset 7
+        // (http://) or 8 (https://) -- fetch_auth_start below.
+        mov r8, [rip + fetch_is_https];
         mov rcx, 7;
+        add rcx, r8;                              // auth_start = 7 + is_https
       fetch_auth_scan:
         xor r8, r8;
         mov_b r8, [rdi + rcx*1];
@@ -272,13 +335,25 @@ module Main = structure {
 
       fetch_auth_end_nul:
         mov r9, rcx;                             // r9 = host_end_offset
+        mov r8, [rip + fetch_is_https];
+        cmp r8, 0;
+        jne fetch_default_port_443_a;
         mov r13, 80;                              // port = 80 (default; final placement)
+        jmp fetch_path_default;
+      fetch_default_port_443_a:
+        mov r13, 443;                              // port = 443 (https default)
         jmp fetch_path_default;
 
       fetch_auth_end_slash:
         mov r9, rcx;                             // r9 = host_end_offset
-        mov r13, 80;                              // port = 80 (default; final placement)
         mov r10, rcx;                             // r10 = path_start_offset (points at '/')
+        mov r8, [rip + fetch_is_https];
+        cmp r8, 0;
+        jne fetch_default_port_443_b;
+        mov r13, 80;                              // port = 80 (default; final placement)
+        jmp fetch_scan_path;
+      fetch_default_port_443_b:
+        mov r13, 443;                              // port = 443 (https default)
         jmp fetch_scan_path;
 
       fetch_auth_end_colon:
@@ -347,14 +422,19 @@ module Main = structure {
         // instead of stopping on a NUL byte, the field-end / string-end
         // condition is "cursor == host_end_offset" (r9).
       fetch_host_ip_init:
+        mov r8, [rip + fetch_is_https];
         mov rax, rdi;
         add rax, 7;
+        add rax, r8;                                    // host_ptr = rdi + auth_start
         mov r14, rax;                                   // host_ptr (final placement)
         mov rax, r9;
         sub rax, 7;
+        sub rax, r8;                                    // host_len = host_end - auth_start
         mov rbx, rax;                                    // host_len (final placement)
 
-        mov rcx, 7;                                       // cursor = host_start_offset
+        mov r8, [rip + fetch_is_https];
+        mov rcx, 7;
+        add rcx, r8;                                       // cursor = host_start_offset (auth_start)
         xor rdx, rdx;                                       // rdx = accumulated u32
         xor rsi, rsi;                                        // rsi = dot count (0..3)
       fetch_ip_field:
@@ -420,6 +500,19 @@ module Main = structure {
         pop rax;                                                                // restore fd (flags from cmp survive pop)
         jl fetch_connect_fail;
         mov r12, rax;                                                           // fd (final placement; ip_u32 no longer needed)
+
+        // ---- Step 5.5: TLS-wrap call site for https:// (Wave mu-01). --
+        // WEAK passthrough (see file header) -- ignored return value.
+        // host_ptr/host_len (r14/rbx) are still live from Step 4.
+        mov r9, [rip + fetch_is_https];
+        cmp r9, 0;
+        je fetch_tls_skip;
+        mov rdi, r12;                                                            // sock_fd
+        xor rsi, rsi;                                                             // trust_cap (none at this landing)
+        mov rdx, r14;                                                             // hostname_ptr
+        mov rcx, rbx;                                                             // hostname_len
+        call fetch_net_tls_wrap;
+      fetch_tls_skip:
 
         // ---- Step 6: send the request as a 5-sys_send chain. --------
         mov rdi, r12;
@@ -638,4 +731,31 @@ module Main = structure {
         hlt
       }
     } @no_frame
+
+  // =========================================================================
+  // fetch_net_tls_wrap(sock_fd, trust_cap, hostname_ptr, hostname_len)
+  //   -> 0 | nz     (Wave mu-01, fetch#5)
+  //
+  // WEAK STUB (see file header): always returns 0 (success-passthrough).
+  // Every argument is unread. Pure leaf. Same posture, and the exact
+  // same reason, as pdxcurl's TlsWire::tls_wire_net_tls_wrap
+  // (src/tls_wire.pdx in that repo) and pdxdig's DotWire::dot_wire_
+  // net_tls_wrap (src/dot_wire.pdx, this same wave's mu-03 item):
+  // libpdx-net is not linkable from a satellite repo (no cross-repo
+  // extern, no STB_WEAK binding in this toolchain) and libpdx-net's
+  // OWN net_tls_wrap is itself still scaffold-only. The ONE call site
+  // (Step 5.5 in `_start` above) is the only edit a future real
+  // libpdx-net landing needs -- signature and argument order stay
+  // fixed, only this body swaps from `xor rax,rax; ret` to a real
+  // handshake.
+  // =========================================================================
+  pub let fetch_net_tls_wrap : (u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (sock_fd: u64) (trust_cap: u64) (hostname_ptr: u64) (hostname_len: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "fetch#5 (Wave mu-01) Main::fetch_net_tls_wrap WEAK stub. Carries the eventual real 4-arg net_tls_wrap contract (rdi=sock_fd, rsi=trust_cap, rdx=hostname_ptr, rcx=hostname_len) and unconditionally returns 0 (success) without inspecting any argument -- an https:// request in this binary therefore proceeds in plaintext over the already-open TCP socket. Pure leaf: no callee-save touch, no push/pop, no stack use, matching pdxcurl's tls_wire_net_tls_wrap and pdxdig's dot_wire_net_tls_wrap verbatim.",
+      block: {
+        xor rax, rax;
+        ret
+      }
+    }
 }
